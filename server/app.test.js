@@ -6,13 +6,15 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { createApp } from './app.js';
 import { makePassages, normalizeTerms, retrieve, sanitizeName, MAX_BYTES } from './pipeline.js';
+import { createAnalyzer } from './analysis.js';
+import { createIntegrations } from './integrations.js';
 
-async function fixture(run) {
+async function fixture(run, options = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'researchlens-test-'));
   let app, server, base;
-  async function stop() { await app.locals.whenIdle(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  async function stop() { await app.locals.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   async function start() {
-    app = await createApp({ dataDir }); server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+    app = await createApp({ dataDir, analyzer: createAnalyzer({ env: {} }), integrations: await createIntegrations({}), ...options }); server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
     base = `http://127.0.0.1:${server.address().port}`;
   }
   await start();
@@ -136,6 +138,53 @@ test('passages are exact overlapping slices within one PDF page; normalization a
   assert.equal(new Set(ranked.slice(0, 2).map(p => p.documentId)).size, 2);
   assert.ok(ranked.every(p => p.documentId !== 'c'));
   assert.deepEqual(retrieve(candidates, 'the and of'), []);
+});
+
+test('analysis API requires consent, retrieves server evidence and returns traceable claims', () => {
+  let calls = 0;
+  const analyzer = createAnalyzer({ env: { OPENAI_API_KEY: 'mock-secret', OPENAI_MODEL: 'mock-model' }, fetchImpl: async (url, options) => {
+    calls++;
+    const passages = JSON.parse(JSON.parse(options.body).input).passages;
+    const p = passages[0];
+    return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify({
+      claims: [{ text: 'Tutoring needs teacher supervision.', citations: [{ passageId: p.id, quote: p.text }] }], limitations: [],
+    }) }] }] });
+  } });
+  return fixture(async f => {
+    assert.equal((await f.json('/api/health')).analysisAvailable, true);
+    await f.upload([['tutoring.txt', 'Tutoring needs teacher supervision.']]); await f.idle();
+    assert.equal((await f.post('/api/analyze', { question: 'tutoring' })).status, 400);
+    assert.equal((await f.post('/api/analyze', { question: '', consent: true })).status, 400);
+    const response = await f.post('/api/analyze', { question: 'tutoring', consent: true, passages: [{ id: 'forged' }] });
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    const citation = result.claims[0].citations[0];
+    assert.equal((await f.json('/api/passages/' + citation.passageId)).text, citation.quote);
+    assert.ok(!JSON.stringify(result).includes('mock-secret'));
+    assert.equal(result.history.saved, false);
+    assert.deepEqual((await (await f.post('/api/analyze', { question: 'astrophysics', consent: true })).json()).claims, []);
+    assert.equal(calls, 1);
+    assert.equal((await f.request('/api/metadata')).status, 503);
+    assert.equal((await f.request('/api/sessions')).status, 503);
+  }, { analyzer });
+});
+
+test('analysis API sanitizes provider failures and rejects sources deleted in flight', () => {
+  let release, started;
+  const startedPromise = new Promise(resolve => { started = resolve; });
+  const analyzer = { available: true, analyze: async () => { started(); await new Promise(resolve => { release = resolve; }); return { claims: [], limitations: [] }; } };
+  return fixture(async f => {
+    const upload = await f.upload([['test.txt', 'Tutoring needs supervision.']]); const doc = (await upload.json()).documents[0]; await f.idle();
+    const pending = f.post('/api/analyze', { question: 'tutoring', consent: true });
+    await startedPromise;
+    assert.equal((await f.post('/api/analyze', { question: 'tutoring', consent: true })).status, 429);
+    await f.request('/api/documents/' + doc.id, { method: 'DELETE' });
+    release(); assert.equal((await pending).status, 409);
+    await f.upload([['retry.txt', 'Tutoring needs supervision.']]); await f.idle();
+    analyzer.analyze = async () => { throw new Error('secret provider detail'); };
+    const failed = await f.post('/api/analyze', { question: 'tutoring', consent: true });
+    assert.equal(failed.status, 502); assert.ok(!(await failed.text()).includes('secret provider detail'));
+  }, { analyzer });
 });
 
 function makePdf(pageTexts) {

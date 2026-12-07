@@ -1,138 +1,58 @@
-# Low-Level Design: ResearchLens
+﻿# Low-Level Design: ResearchLens
 
-## 1. Implementation scope
-This document describes the current JavaScript implementation, reviewed on 22 October 2026. The application retrieves source passages; it does not call an AI model or generate research findings.
+Reviewed 7 December 2026. See HLD.md for boundaries and README.md for setup. This document describes implemented code; live verification scope is recorded in VIVA.md.
 
-## 2. Backend modules
-### server/app.js
-createApp({ dataDir }) initializes the upload directory, restores or creates the workspace, migrates old metadata, registers routes, and returns Express. dataDir defaults to RESEARCHLENS_DATA_DIR or the resolved data directory.
+## Stored structures
 
-| Function | Responsibility |
+- Local workspace v2: id (UUID, assigned once), version, question, documents[], passages[], results, activity[].
+- Document: UUID id, sanitized name, bytes size, generated storageName, pdf/txt type, synthetic flag, processing/ready/error status, createdAt, pageCount, paragraphCount, extraction units and optional error. Public summaries omit storageName and units and add passageCount.
+- Passage: UUID id, documentId, filename, synthetic flag, exact text, startOffset/endOffset, wordCount, PDF page or TXT paragraphStart/paragraphEnd. Retrieval adds rank, score and matchedTerms.
+- Activity: UUID id, message, createdAt; latest 100 retained locally.
+- MongoDB validators: server/mongo.js mongoSchemas. workspaces requires string _id/question and version=2. documents requires string _id/workspaceId/name, size within upload limits, enumerated type/status and Boolean synthetic. Document _id is the local UUID. Index: workspaceId + createdAt; _id uniqueness is built in. Additional derived fields are allowed. Schema changes require explicit migration review; startup applies current validators without repairing invalid legacy records.
+- PostgreSQL DDL: server/sessions.sql. research_sessions UUID PK, workspace_id UUID, nonempty question up to 4,000 characters, timestamptz. session_activity UUID PK, session_id FK with ON DELETE CASCADE, constrained kind and passage_count, timestamptz. Indexes support workspace/date selection and activity joins. The SQL initialization is idempotent creation, not a general schema-version migration framework.
+
+## HTTP contracts
+
+| Method/path | Behavior |
 | --- | --- |
-| save() | Snapshot workspace, serialize writes, replace workspace.json via temporary file |
-| activity(message) | Prepend UUID/timestamp event; retain latest 100 |
-| summary(doc) | Omit storageName and extraction units; calculate passageCount |
-| processDocument(doc) | Read original, extract, replace passages, update status, persist |
-| enqueue(doc) | Append processing to a promise queue |
-| ingest(files, synthetic) | Validate batch, reserve slots, create metadata, persist, enqueue |
-| cleanup(files) | Remove temporary uploaded files |
-| httpError(message, status) | Attach HTTP status to an Error |
-| asyncRoute(handler) | Forward rejected route promises to Express error middleware |
-| app.locals.whenIdle() | Wait for processing and writes, used by tests |
+| GET /api/health | analysisAvailable means configured, not proof the key/model works; returns local/Mongo/PostgreSQL status without credentials |
+| GET /api/workspace | Question, document summaries, local activity, latest retrieval, upload limits |
+| PATCH /api/workspace | Validate and save question; clear retrieval on change |
+| POST /api/documents | Multipart files/file; validate and reserve slots; persist then queue extraction; 202 |
+| POST /api/samples | Load three explicitly synthetic fixtures; 202; reject duplicate samples |
+| GET /api/documents/:id | Document summary with exact passages |
+| GET /api/documents/:id/file | Download original |
+| GET /api/passages/:id | One exact passage |
+| DELETE /api/documents/:id | Reject while processing; remove original, metadata/passages and stale retrieval |
+| POST /api/retrieve | query: nonempty string <=4,000; return up to eight ranked passages and history save outcome |
+| POST /api/analyze | question plus consent:true; server retrieves evidence; return claims, limitations, warning, question, history outcome and model when called |
+| GET /api/metadata | Read MongoDB workspace/document projection, after pending projections; 503 if unavailable |
+| GET /api/sessions | Execute PostgreSQL LEFT JOIN; sessions array or explicit 503 |
 
-### server/pipeline.js
-| Export | Responsibility |
-| --- | --- |
-| MAX_BYTES | 10 * 1024 * 1024 |
-| MAX_DOCUMENTS | 8 |
-| sanitizeName(name) | Strip path parts, normalize Unicode, replace unsafe characters, cap name length |
-| paragraphSpans(text) | Find numbered non-empty paragraphs and character offsets |
-| makePassages(doc, units) | Slice exact overlapping text with source references |
-| extractDocument(doc, buffer) | Decode TXT or extract individual PDF pages |
-| normalizeTerms(text) | Normalize terms, remove stop words, simplify plurals |
-| retrieve(passages, query, limit = 8) | Rank positive lexical matches and diversify selection |
+Analysis returns 501 when unconfigured, 400 for invalid question/missing consent/no readable document, 429 for another in-flight request, 409 for removed evidence, and sanitized 502 for provider/validation failures. Zero lexical matches returns empty claims without a provider call. Other errors use a JSON error string; unknown API endpoints return 404. Local-origin checks and 64 KB JSON limit remain.
 
-## 3. Stored data
-### Workspace
-| Field | Meaning |
-| --- | --- |
-| version | Schema version, currently 2 |
-| question | Saved research question |
-| documents | Document records |
-| passages | Extracted passage records |
-| results | Latest retrieval object or null |
-| activity | Up to 100 latest document lifecycle events |
+## Functions and concurrency
 
-### Document
-Fields: id (UUID), name (sanitized display name), size (bytes), storageName (UUID plus extension), type (pdf/txt), synthetic (boolean), status (processing/ready/error), createdAt (ISO timestamp), pageCount, paragraphCount, units after extraction, and error on failure.
+server/app.js createApp restores local state, assigns a stable UUID, migrates legacy state and creates routes. save captures a JSON snapshot before awaiting; writes serializes local file replacement. After commit, projections serializes optional MongoDB snapshots. whenIdle awaits extraction, local writes and projections; close also closes DB connections. These queues order work within one process; they are not distributed locks.
 
-API document summaries exclude storageName, units, and legacy pages. They add passageCount. Document detail additionally includes its passages.
+processDocument reads the original, calls extractDocument, replaces document passages and records status. enqueue chains processing promises. ingest reserves document slots synchronously before its first await, preventing concurrent requests from exceeding eight slots. asyncRoute wraps promises with catch(next), adapting rejected async work to Express 4's error callback. Multer's fileFilter and filename use error-first callbacks.
 
-### Passage
-Fields: id, documentId, filename, synthetic, startOffset, endOffset, wordCount, text. PDF passages add page; TXT passages add paragraphStart and paragraphEnd. Offsets refer to the extraction unit: an individual PDF page or the full TXT text.
+server/pipeline.js extractDocument decodes fatal UTF-8 or PDF.js physical pages; makePassages slices exact text with approximately 250–400 words and overlapping context. Short pages stay short and PDF passages never cross pages. normalizeTerms removes English stop words and handles simple plurals. retrieve uses BM25-style weights, coverage, and source/overlap discounts; zero-score passages are excluded. This is lexical retrieval, not semantic understanding or confidence scoring.
 
-### Retrieval result
-Fields: query, createdAt, kind equal to keyword-retrieval, and passages. Each returned passage additionally carries score, matchedTerms, and rank. Scores are rounded to four decimals for the response and represent lexical relevance only.
+server/analysis.js createAnalyzer captures server-only configuration and supports injected fetch in tests. analyze caps input at eight excerpts of 6,000 characters each, then calls the fixed Responses URL with a 45-second AbortSignal, store:false, a 3,000 output-token limit, explicit prompt and strict JSON schema. validateAnalysis enforces bounded arrays/text, nonempty claims/citations, retrieved IDs and exact quotes within the transmitted excerpt; metadata is reconstructed from server passages, never model-provided filenames. It does not verify claim entailment. No tools or arbitrary URL fetching are enabled for the model.
 
-### Activity
-Fields: id, message, createdAt. These events record document uploads, readiness, failures, and removal. They are not a full audit log of research reasoning.
+server/mongo.js connectMongo initializes collections/validators/indexes. sync upserts a workspace, replaces/upserts each document summary, then deleteMany removes obsolete records scoped to that workspace. read uses findOne and find; close releases the driver. migrate-mongo.js replays local metadata only after current-app migration has assigned an ID. No local files are removed.
 
-## 4. HTTP interface
-| Method and path | Input | Success / behavior |
-| --- | --- | --- |
-| GET /api/health | None | status, analysisAvailable=false, retrievalAvailable=true |
-| GET /api/workspace | None | Workspace summaries, results, activity, limits |
-| PATCH /api/workspace | question string | Save question; reject non-string or over 4,000 characters |
-| POST /api/documents | Multipart files or legacy file | 202 with document summaries |
-| POST /api/samples | None | 202 with three synthetic document summaries |
-| GET /api/documents/:id | Document UUID | Summary and passages; 404 if absent |
-| GET /api/passages/:id | Passage UUID | Exact passage; 404 if absent |
-| GET /api/documents/:id/file | Document UUID | Download original |
-| DELETE /api/documents/:id | Document UUID | { ok: true }; 409 while processing |
-| POST /api/retrieve | Non-empty query, max 4,000 characters | Latest ranked retrieval object |
-| POST /api/analyze | No implemented analysis contract | 501, code ANALYSIS_NOT_CONFIGURED |
+server/postgres.js connectPostgres applies DDL. record acquires one pool client, BEGINs, inserts session/activity with parameters, COMMITs or ROLLBACKs and releases in finally. SESSION_JOIN limits sessions before joining, groups activities and uses FILTER/coalesce to return [] for sessions with no activities. $1 scopes reads by workspace; values never become SQL text. There is no transaction across PostgreSQL, MongoDB and the filesystem.
 
-Errors use an error string. Unknown /api endpoints return 404. Multer limit errors return 400. Unexpected server failures use a generic 500 message. A browser Origin outside configured local origins receives 403.
+## Frontend
 
-## 5. Ingestion algorithm
-1. Multer accepts PDF/TXT extensions and writes under UUID filenames.
-2. Enforce file-size, file-count, and multipart field limits.
-3. ingest checks non-empty batch, zero-byte files, and total workspace capacity.
-4. Reserve document slots synchronously before awaiting persistence to avoid concurrent over-allocation within the process.
-5. Persist metadata and enqueue each document. Roll back new metadata and files if initial save fails.
-6. Extract in the processing queue; set ready and attach passages, or set error and clear its passages.
-7. Save status and add activity.
+BrowserRouter surrounds App so its shared useState survives navigation. Routes render workspace, Library, VivaPage and a not-found page. api awaits fetch and JSON, checks response.ok and has a 60-second timeout. VivaPage's status fetch uses AbortController cleanup. Library and history actions have loading/error/empty/success states.
 
-Failed extraction records remain visible and count toward the workspace cap.
+App owns question, document workspace, analysis, results, source drawer, loading flags and errors. uploadFiles, findPassages, analyze, openSource and removeDocument use try/catch/finally. Source/retrieval counters discard superseded results. The analysis counter invalidates drafts on question edits, uploads, sample loads and deletions. Consent is required in both client and API. Citations open the same accessible evidence drawer with keyboard focus trapping and Escape handling. Analysis is intentionally transient; reload clears it.
 
-## 6. Text extraction and chunking
-PDF extraction first checks for a PDF header in the first 1,024 bytes. PDF.js reads every page using getTextContent(). Text items are joined with spaces or newlines based on layout coordinates and end-of-line markers. Blank pages retain their place in page numbering. If every page is blank, return the OCR-required error.
+Question saving is debounced by 500 ms and processing polls every 1,200 ms. Await yields its function to the event loop; synchronous extraction/retrieval still consumes CPU time. React state setters schedule a render, rather than modifying the current render's captured value. Event-loop and hoisting examples are explanations in VivaPage/VIVA.md, not artificial timers or behavior added to production.
 
-TXT extraction uses fatal UTF-8 decoding. It rejects null bytes, a PDF header disguised as TXT, and whitespace-only content. Paragraphs are separated by blank lines or form feeds.
+## Tests
 
-Chunking uses whitespace-delimited word offsets. Units with up to 400 words form one passage. Longer units are balanced into roughly 250–400-word passages, normally with 60-word overlap. For 401–439 words, overlap is increased to keep two passages at least 250 words each. Short pages remain short. PDF passages never cross page boundaries. Stored passage text is a direct slice of extracted text.
-
-## 7. Retrieval algorithm
-1. Apply Unicode NFKD normalization, remove combining marks, and lowercase.
-2. Extract letter/number terms, remove common English stop words and one-character terms, and simplify some plural endings.
-3. Deduplicate query terms; compute term frequencies for each passage.
-4. Calculate inverse document frequency and BM25-style term contributions, with constants k1=1.2 and b=0.75.
-5. Multiply raw score by 0.5 plus the fraction of query terms matched.
-6. Discard zero-score candidates.
-7. Greedily select results, discounting repeated document sources by 1 + 0.8 * selectedSourceCount and overlapping passages by a factor of 0.65.
-8. Return up to eight passages with original raw scores, matched terms, and selection ranks.
-
-This is an in-memory scan recalculated per query. It does not infer synonyms, contradictions, or truth. Diversification changes selection order; returned score is the raw relevance score rather than the adjusted selection score.
-
-## 8. Frontend state and actions
-App uses React hooks for workspace, question, active tab, retrieval results, source drawer, selected passage index, upload/search/delete states, and notices/errors.
-
-| Action | Implementation |
-| --- | --- |
-| refresh | Load workspace and initialize question |
-| uploadFiles | Validate basic constraints, submit FormData, refresh |
-| loadSamples | POST sample set and refresh |
-| findPassages | Save question, submit retrieval, show Overview |
-| openSource | Load document detail and locate selected passage |
-| removeDocument | DELETE source, clear results, refresh |
-| analyze | Call placeholder endpoint and show explanatory notice |
-
-Question persistence is debounced by 500 ms. Workspace polling runs every 1,200 ms while processing exists. Request counters prevent stale retrieval/source responses from replacing newer requests. Changing the question clears current results.
-
-The evidence drawer focuses its close button, traps Tab navigation, supports Escape, and returns focus on close. Tab controls support arrows, Home, and End. EmptyResults provides honest placeholder content for unimplemented views.
-
-## 9. Lifecycle and consistency
-Startup clears retrieval results. Old schema documents and interrupted processing records are reprocessed from originals. Existing ready records retain passage IDs on ordinary restart. Uploads, changed questions, successful processing, and deletion invalidate results. The server serializes writes but offers no cross-process locking or database transactions.
-
-Deletion rejects processing documents, removes the original, filters document and passage arrays, clears results, records activity, and saves metadata. Historical activity may still contain the removed filename.
-
-## 10. Tests and operating commands
-server/app.test.js uses node:test with isolated temporary data directories. It contains coverage for TXT paragraphs, retrieval, restart persistence, downloads, deletion, PDF blank-page numbering, OCR failure, upload rejection, concurrent document caps, synthetic labeling, chunk boundaries, normalization, and source diversity.
-
-Commands:
-- npm install
-- npm run dev
-- npm test
-- npm run build
-
-Build produces frontend assets only. Documentation preparation did not execute the tests or verify the live deployment. Public hosting, AI integration, authentication, cloud persistence, and report generation require additional implementation.
+server/app.test.js covers the original pipeline plus analysis endpoint contracts and in-flight deletion. server/analysis.test.js mocks the provider transport and validates failure cases. server/databases.test.js covers disabled/outage states and opt-in real MongoDB/PostgreSQL tests in uniquely named disposable database/schema namespaces. tests/ui.spec.js drives Chromium with mocked API responses for routing, retry, consent, loading, citation viewing and stale-draft clearing. Browser mocks do not prove real provider success. Run npm test, npm run test:ui and npm run build.
