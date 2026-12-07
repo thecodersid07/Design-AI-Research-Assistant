@@ -5,8 +5,11 @@ import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { extractDocument, sanitizeName, retrieve, MAX_BYTES, MAX_DOCUMENTS } from './pipeline.js';
+import { createAnalyzer } from './analysis.js';
+import { createIntegrations } from './integrations.js';
 
-export async function createApp({ dataDir = process.env.RESEARCHLENS_DATA_DIR || path.resolve('data') } = {}) {
+export async function createApp({ dataDir = process.env.RESEARCHLENS_DATA_DIR || path.resolve('data'), analyzer = createAnalyzer(), integrations } = {}) {
+  integrations ||= await createIntegrations();
   dataDir = path.resolve(dataDir);
   const app = express(), uploadDir = path.join(dataDir, 'uploads'), metadataPath = path.join(dataDir, 'workspace.json');
   await fs.mkdir(uploadDir, { recursive: true });
@@ -16,10 +19,15 @@ export async function createApp({ dataDir = process.env.RESEARCHLENS_DATA_DIR ||
     if (error.code !== 'ENOENT') throw new Error('Workspace metadata could not be read. Restore workspace.json before restarting.', { cause: error });
     workspace = { version: 2, question: '', documents: [], passages: [], results: null, activity: [] };
   }
-  let writes = Promise.resolve(), processing = Promise.resolve();
+  workspace.id ||= randomUUID();
+  let writes = Promise.resolve(), processing = Promise.resolve(), projections = Promise.resolve();
   function save() {
     const snapshot = JSON.stringify(workspace, null, 2);
-    const next = writes.catch(() => {}).then(async () => { await fs.writeFile(`${metadataPath}.tmp`, snapshot); await fs.rename(`${metadataPath}.tmp`, metadataPath); });
+    const next = writes.catch(() => {}).then(async () => {
+      await fs.writeFile(`${metadataPath}.tmp`, snapshot); await fs.rename(`${metadataPath}.tmp`, metadataPath);
+      // Local commit precedes optional projection; a DB outage cannot lose the local snapshot.
+      projections = projections.catch(() => {}).then(() => integrations.sync(JSON.parse(snapshot)));
+    });
     writes = next; return next;
   }
   function activity(message) { workspace.activity.unshift({ id: randomUUID(), message, createdAt: new Date().toISOString() }); workspace.activity = workspace.activity.slice(0, 100); }
@@ -62,7 +70,18 @@ export async function createApp({ dataDir = process.env.RESEARCHLENS_DATA_DIR ||
     if (req.get('origin') && !origins.includes(req.get('origin'))) return res.status(403).json({ error: 'This workspace only accepts local requests.' });
     next();
   });
-  app.get('/api/health', (req, res) => res.json({ status: 'ok', analysisAvailable: false, retrievalAvailable: true }));
+  app.get('/api/health', (req, res) => res.json({ status: 'ok', analysisAvailable: analyzer.available, retrievalAvailable: true, persistence: { authoritative: 'local', ...integrations.status } }));
+  app.get('/api/metadata', asyncRoute(async (req, res) => {
+    await projections;
+    const data = await integrations.metadata(workspace.id);
+    if (!data) return res.status(503).json({ error: 'MongoDB metadata is unavailable. Local documents remain available.' });
+    res.json(data);
+  }));
+  app.get('/api/sessions', asyncRoute(async (req, res) => {
+    const sessions = await integrations.sessions(workspace.id);
+    if (!sessions) return res.status(503).json({ error: 'PostgreSQL session history is unavailable. Local activity remains available.' });
+    res.json({ sessions });
+  }));
   app.get('/api/workspace', (req, res) => res.json({ version: 2, question: workspace.question, documents: workspace.documents.map(summary), activity: workspace.activity, results: workspace.results, limits: { maxDocuments: MAX_DOCUMENTS, maxBytes: MAX_BYTES } }));
   app.patch('/api/workspace', asyncRoute(async (req, res) => {
     if (typeof req.body.question !== 'string' || req.body.question.length > 4000) return res.status(400).json({ error: 'Enter a question of up to 4,000 characters.' });
@@ -138,16 +157,38 @@ export async function createApp({ dataDir = process.env.RESEARCHLENS_DATA_DIR ||
     const ids = new Set(workspace.documents.filter(doc => doc.status === 'ready').map(doc => doc.id));
     if (!ids.size) return res.status(400).json({ error: 'Add a readable document first.' });
     const results = { query, createdAt: new Date().toISOString(), kind: 'keyword-retrieval', passages: retrieve(workspace.passages.filter(p => ids.has(p.documentId)), query) };
-    workspace.results = results; await save(); res.json(results);
+    workspace.results = results; await save();
+    const history = await integrations.record(workspace.id, query, 'retrieval', results.passages.length);
+    res.json({ ...results, history });
   }));
-  app.post('/api/analyze', (req, res) => res.status(501).json({ error: 'AI analysis is not connected. Use Find passages to explore matching source text.', code: 'ANALYSIS_NOT_CONFIGURED' }));
+  let analysisBusy = false;
+  app.post('/api/analyze', asyncRoute(async (req, res) => {
+    if (!analyzer.available) return res.status(501).json({ error: 'AI analysis is unavailable. Configure OPENAI_API_KEY and OPENAI_MODEL on the server.', code: 'ANALYSIS_NOT_CONFIGURED' });
+    const question = req.body?.question;
+    if (typeof question !== 'string' || !question.trim() || question.length > 4000) return res.status(400).json({ error: 'Enter a question of 1-4,000 characters.' });
+    if (req.body.consent !== true) return res.status(400).json({ error: 'Confirm sending the question and retrieved excerpts to OpenAI.' });
+    if (analysisBusy) return res.status(429).json({ error: 'An analysis is already running. Please wait.' });
+    const ready = new Set(workspace.documents.filter(d => d.status === 'ready').map(d => d.id));
+    if (!ready.size) return res.status(400).json({ error: 'Add a readable document first.' });
+    const passages = retrieve(workspace.passages.filter(p => ready.has(p.documentId)), question);
+    analysisBusy = true;
+    try {
+      const result = await analyzer.analyze(question, passages);
+      if (passages.some(p => !workspace.passages.some(current => current.id === p.id))) return res.status(409).json({ error: 'Sources changed during analysis. Please retry.' });
+      const history = await integrations.record(workspace.id, question, 'analysis', passages.length);
+      res.json({ ...result, question, history, warning: 'AI draft: citations and verbatim quotes are checked, but claim support is not automatically verified. Inspect the evidence.' });
+    } catch {
+      res.status(502).json({ error: 'AI analysis failed, timed out, or returned invalid citations. No generated claims were accepted.' });
+    } finally { analysisBusy = false; }
+  }));
   app.use('/api', (req, res) => res.status(404).json({ error: 'Endpoint not found.' }));
   app.use((error, req, res, next) => {
     const status = error instanceof multer.MulterError ? 400 : error.status || 500;
     const messages = { LIMIT_FILE_SIZE: 'This file is too large. The limit is 10 MB per file.', LIMIT_FILE_COUNT: 'Upload no more than 8 documents.', LIMIT_UNEXPECTED_FILE: 'Upload no more than 8 PDF or TXT documents.' };
     res.status(status).json({ error: messages[error.code] || (status < 500 ? error.message : 'Something went wrong saving your workspace. Please try again.') });
   });
-  app.locals.whenIdle = () => processing.then(() => writes);
+  app.locals.whenIdle = async () => { await processing; await writes; await projections; };
+  app.locals.close = async () => { await app.locals.whenIdle(); await integrations.close(); };
   return app;
 }
 function httpError(message, status) { return Object.assign(new Error(message), { status }); }

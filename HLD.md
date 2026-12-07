@@ -1,86 +1,42 @@
-# High-Level Design: ResearchLens
+﻿# High-Level Design: ResearchLens
 
-## 1. Purpose and scope
-ResearchLens is a personal document research workspace for PS 03, Intelligent Research & Knowledge Synthesis. The current prototype implements document ingestion, text extraction, lexical passage retrieval, and source inspection. It does not yet generate AI answers, comparisons, contradictions, evidence-gap assessments, or research reports.
+Reviewed 7 December 2026. ResearchLens is a single-process personal workspace using React/Vite and Express. Upload, extraction, keyword retrieval and original-source inspection work without AI or databases. Optional integrations add cited AI drafts, MongoDB metadata CRUD and PostgreSQL research-session history.
 
-This design describes the repository implementation reviewed on 22 October 2026. Planned capabilities are explicitly separated from existing behavior.
-
-## 2. Architecture
-The application is a React single-page interface connected to an Express API. The API owns one shared workspace in memory and persists it as JSON alongside original uploaded files. There is no database or external model service.
-
-```mermaid
-flowchart TD
-  U["User browser"] --> R["React dashboard"]
-  R --> V["Vite development proxy"]
-  V --> A["Express API"]
-  A --> P["Extraction and retrieval pipeline"]
-  A --> J["Workspace JSON"]
-  A --> F["Original uploaded files"]
-  F --> P
-  P --> A
-```
-
-The Vite proxy is a development arrangement. A static frontend deployment needs a separately configured API and persistence arrangement to reproduce the local workflow.
-
-## 3. Components
+## Components and boundaries
 
 | Component | Source | Responsibility |
 | --- | --- | --- |
-| Dashboard | src/App.jsx | Uploads, question input, retrieval, activity, source drawer, document deletion |
-| Presentation | src/styles.css | Layout, responsive styling, visual states |
-| React entry | src/main.jsx | Mount the application |
-| API and workspace | server/app.js | Validation, routes, persistence, processing queue, migration |
-| Processing pipeline | server/pipeline.js | PDF/TXT extraction, passage creation, lexical ranking |
-| Server entry | server/index.js | Start Express |
-| Sample sources | samples/ | Three explicitly synthetic AI tutoring documents |
-| Integration tests | server/app.test.js | Temporary-workspace API and processing checks |
-| Development configuration | vite.config.js | React integration and API proxy |
+| Persistent application shell | src/App.jsx | useState, uploads, retrieval, AI consent/results, evidence drawer |
+| Browser routes | src/main.jsx; src/App.jsx Routes | / workspace, /library, /viva, not-found; shared state survives navigation |
+| Library and viva views | src/ProjectPages.jsx | Metadata inspection, service status, joined session history, concept explanations |
+| Fetch boundary | src/api.js | async/await, JSON parsing, HTTP status checking, timeout/error propagation |
+| Express API | server/app.js | Validation, local state, upload/processing queues, analysis endpoint |
+| Passage pipeline | server/pipeline.js | PDF/TXT extraction, exact overlapping slices, lexical ranking |
+| AI adapter | server/analysis.js | Prompt, structured Responses request, citation/quote validation |
+| Optional persistence | server/integrations.js | Status and graceful degradation; credentials never returned |
+| MongoDB projection | server/mongo.js | Validated workspace/document collections; metadata CRUD |
+| Relational history | server/postgres.js; server/sessions.sql | Transactional session/activity writes and parameterized LEFT JOIN |
 
-## 4. Technology decisions
-- React 18 and Vite 6 provide a fast client development workflow.
-- Plain CSS and Lucide React provide the interface without a component framework.
-- Express 4 provides HTTP routes; Multer 2 handles multipart disk uploads.
-- Mozilla PDF.js extracts text from individual PDF pages.
-- Node filesystem APIs store originals and metadata.
-- Node's built-in test runner exercises the backend.
-- package.json requires Node.js 22.13.0 or newer.
-- No AI SDK, embeddings, vector database, authentication, or third-party document storage is implemented.
+The browser calls only same-origin /api endpoints. Vite proxies to Express in development. Only the server talks to OpenAI, MongoDB and PostgreSQL. Production hosting needs an API reverse proxy, durable data directory and index.html fallback for client routes; the frontend build alone supplies none of these services.
 
-## 5. Principal flows
-### Document ingestion
-The user uploads PDF or UTF-8 TXT files. Multer validates extensions and upload limits and writes files under generated names. The API reserves workspace slots, persists processing metadata, and queues extraction. Extracted text becomes overlapping passages. Success updates the document to ready; extraction failure updates it to error and provides a user-facing explanation. The client polls while documents are processing.
+## Local-first persistence
 
-### Retrieval
-The user enters a question and selects Find passages. The API searches passages from ready documents using normalized query terms and BM25-style weighting. It returns at most eight matching passages, with adjustments for source diversity and overlap. The user can inspect their exact stored text and source references. A lack of matching terms returns an empty result, not an inferred answer.
+workspace.json remains authoritative for workspace ID, question, documents, passages, latest retrieval and the last 100 lifecycle events. Originals stay in uploads/. Writes are serialized and replaced through a temporary file. Version-1 workspaces re-extract originals; interrupted extraction resumes; ready passage IDs survive ordinary restarts. Latest retrieval clears on restart and source/question changes. AI drafts are transient client state, not saved research reports.
 
-### Source inspection and deletion
-The evidence drawer displays PDF page references or TXT paragraph ranges, with previous/next passage navigation and original-file download. Deletion removes a completed document, its original file, and its passages, then clears retrieval results. Processing documents cannot be deleted until processing finishes.
+MongoDB is an optional, rebuildable metadata projection, not a silent storage replacement. A successful local save queues an ordered projection of that snapshot. Workspaces and documents live in separate collections linked by workspaceId. Large extraction units, passage text and originals remain local, avoiding MongoDB's per-document size limit. A document upload creates metadata, extraction updates its state, /api/metadata reads MongoDB, and deletion removes projected metadata after the local commit. MongoDB does not enforce foreign keys; application-scoped synchronization maintains references.
 
-## 6. Persistence and consistency
-The default data directory contains workspace.json and uploads/. RESEARCHLENS_DATA_DIR can override the location. Workspace version 2 contains documents, passages, question, latest results, and activity.
+Projection writes span multiple records and are eventually consistent, not cross-store transactions. On failure, local work succeeds and health shows unavailable. A later successful save or restart reconciles the complete snapshot; the explicit migration command does the same. A connection unavailable at startup needs a server restart after repair. Restoring data requires the entire local directory; MongoDB alone cannot restore originals/passages.
 
-Writes are serialized within one process. Each snapshot is written to a temporary file and renamed into place. Processing is also queued within the process. Startup migrates older workspace metadata and resumes interrupted processing from preserved originals. Normal restarts preserve existing passage IDs but clear previous retrieval results.
+PostgreSQL independently records each completed retrieval/analysis as a research session plus an activity row. The two inserts use one transaction. Sessions reference the local workspace UUID logically; activities reference their session through an enforced foreign key. A LEFT JOIN returns up to 20 recent sessions, including sessions without activity. A history failure never invalidates successful retrieval/analysis: the response reports history.saved=false. Failed history writes are not replayed. Historical questions remain after document deletion; no passages or original files are stored in PostgreSQL.
 
-This is not a transactional database or a multi-process storage design. Independent server instances must not share these files without further coordination.
+## AI and trust
 
-## 7. Limits and security boundaries
-- Maximum eight documents, including documents with extraction errors.
-- Maximum 10 MiB per file and 4,000 characters per research question.
-- JSON request bodies limited to 64 KB.
-- Display names sanitized; stored upload filenames generated using UUIDs.
-- API responses omit internal storage names and full extraction units.
-- The server permits browser Origin values for configured localhost development ports; this is not authentication.
-- The prototype has no user isolation, accounts, encryption layer, or public-hosting access controls.
-- The current local workflow sends no document text to an AI provider.
-- Data lives on the server filesystem, which is the user's computer only in the local setup.
+Analyze requires both server environment variables and explicit browser consent to send a question and at most eight retrieved excerpts to OpenAI. The server performs retrieval itself; it ignores any client-supplied evidence list. The prompt treats uploaded text and the question as untrusted data, forbids outside claims, demands verbatim support and distinguishes fictional samples. Structured output constrains the shape. Server validation checks every claim has citations, every citation belongs to the retrieved set, and each quote occurs exactly in its passage. The UI labels drafts and synthetic evidence and opens citations in the original evidence drawer.
 
-## 8. Deployment
-Use npm install and npm run dev for the intended local workflow. Vite runs on 127.0.0.1:5173; Express defaults to port 3001. npm run build generates frontend assets only.
+These safeguards do not verify entailment, establish truth, or eliminate prompt injection. A model can produce a misleading claim alongside a valid quote; human review remains necessary. No matches returns empty claims without calling the provider. Refusals, partial output, timeout, malformed JSON and invalid citations fail closed. The server allows one analysis at a time and rejects results if their sources were removed while awaiting the provider. Model choice remains explicit in server configuration.
 
-The published frontend URL does not by itself establish that the backend is deployed or functional. The current backend requires a running Node process, writable persistent storage, and compatible origin/proxy settings. Public deployment requires explicit decisions for access control, API routing, and durable storage.
+## Limits and deployment
 
-## 9. Future architecture
-Planned extensions include objective decomposition, model-assisted synthesis over retrieved passages, claim-level citation checking, comparison and contradiction analysis, evidence gaps, report export, and saved research sessions. Public multi-user operation would additionally require authentication, per-user isolation, durable database/object storage, and resource controls.
+8 documents, 10 MiB per file, 4,000-character questions. PDF pages retain physical numbering; TXT uses paragraph references. Scanned PDF OCR, embeddings, structured comparison, dedicated gap assessment, report export, accounts and multi-user operation remain unimplemented. Local origin checks are not authentication. CPU-heavy extraction and retrieval can block the event loop; promises do not move that work to another thread. Only one server process may own a data directory.
 
-## 10. Validation
-The existing test suite covers core ingestion, extraction, references, limits, retrieval diversity, restarts, downloads, deletion, and synthetic labels. Documentation was checked against source; no runtime test result is claimed by this document. Commands: npm test and npm run build.
+Keep secrets in ignored .env files or deployment secret stores. Never use VITE_ for secrets. Custom data directories must remain outside Git. Optional remote databases receive metadata/questions; OpenAI receives selected excerpts only after Analyze consent. store:false disables response storage for this request but is not a promise of zero provider retention. See VIVA.md for code mappings and README.md for setup and verification.

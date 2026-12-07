@@ -7,3 +7,10 @@ uploads/
 data/
 *.log
 .DS_Store
+playwright-report/
+test-results/
+*.pem
+*.key
+backups/
+# Keep real research inputs under ignored storage, never alongside samples.
+private-documents/
